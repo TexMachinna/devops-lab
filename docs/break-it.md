@@ -284,35 +284,63 @@ The python test (inventory-test with test_app.py) failed, so the rest of the job
 I turned off my self-hosted runner before merging to main, then, I did the merge and both publish jobs were waiting for an available runner. I resumed the runner and it processed the jobs one by one, triggering the second only after the first was finished. In a repository with a team doing multiple merges at once, a single runner for one label can be a point of failure, since it can delay the deployments or simply not process them if its offline.S
 
 - **What happened while the runner was stopped:**
+Both publish jobs (`orders-image / publish` and `inventory-image / publish`) went to **Queued** with
+"Waiting for a runner to pick up this job...". Nothing failed: the tests had already passed on GitHub's
+machines, and GitHub simply held the jobs because no online runner had the labels `self-hosted` + `lab`.
+`ci-ok` also waited, since it needs both publish jobs.
 - **What happened after it started again (order, timing):**
+After `sudo ./svc.sh start`, `wsl-lab` reconnected within seconds and picked up one publish job.
+The second stayed queued until the first finished, then ran: one after the other, never in parallel.
 - **What this means for a team, and how teams solve it:**
+One runner process = one job at a time, and the `lab` label only decides *who may* take a job; it
+doesn't add capacity. With ten people merging, every publish waits in one line, and if the machine is
+off, nothing ships (a single point of failure). Teams fix it with: more runners sharing the same label
+(GitHub gives each job to whichever is free), autoscaling ephemeral runners (e.g. Actions Runner
+Controller on Kubernetes: a fresh runner pod per job, deleted afterwards, which is also safer), and by
+keeping only jobs that need on-prem access (publish, deploy) on self-hosted runners while builds and
+tests stay on GitHub-hosted ones.
 
 ## Stage 9 — Hand-off to the config repo
 
 ### 9.1 `GITHUB_TOKEN` instead of the PAT
 
 - **Symptom:**
-- **My guess:**
+  `update-config` failed at `git push`: "remote: Permission to TexMachinna/platform-config.git denied to
+  github-actions[bot]" (HTTP 403). The checkout step itself still worked.
 - **Confirmed with:**
+`gh run view <run-id> --log-failed` → the 403 on the push step; the checkout step's log showed a
+successful clone.
 - **Cause:**
+`GITHUB_TOKEN` is created per run and scoped to the repository the workflow runs in (devops-lab).
+It can't write to any other repo. Checkout still succeeded only because platform-config is public,
+so anyone can read it. If it were private (as in a company), checkout would already fail with
+"Repository not found".
 - **Fix:**
+Back to `token: ${{ secrets.CONFIG_REPO_TOKEN }}`: a fine-grained PAT limited to platform-config,
+Contents: Read and write, 30-day expiry. Better long-term: a GitHub App token (short-lived, per run).
 - **Interview line:**
+"The built-in GITHUB_TOKEN only covers the repo the workflow runs in, so cross-repo hand-offs need a
+separately scoped credential, ideally a GitHub App token; otherwise a fine-grained PAT limited to that
+one repo, contents only, with a short expiry."
 
 ### 9.2 Re-running `update-config` with nothing to change
 
 - **What happened:**
+I re-ran `update-config` on an older run. `kustomize edit set image` wrote the same tag that was
+already there, so after `git add` there was nothing staged. `git diff --cached --quiet` exited 0, the
+step printed "Nothing to commit: dev already points at <sha-tag>", ran `exit 0`, and the job finished
+**green** with no new commit in platform-config. Without the guard, `git commit` would fail with
+"nothing to commit" and turn the job red for no real reason. The guard makes the job idempotent:
+running it twice gives the same result as running it once.
 
 ### 9.3 Two merges back to back
 
 - **What `concurrency` did:**
-
-## Bonus — Registry login and a hardened runner
-
-### B.1 Wrong registry password
-
-- **Symptom (the login step's error):**
-- **My guess:**
-- **Confirmed with:**
-- **Cause:**
-- **Fix:**
-- **Interview line:**
+Both main runs ran: neither was cancelled, because `cancel-in-progress` now only applies to PRs. When
+the second run reached `update-config`, it showed **Pending** ("waiting for a pending job in the
+concurrency group config-repo") until the first `update-config` finished pushing. Then it ran, checked
+out the already-updated platform-config, set its own tag, committed and pushed without conflict.
+platform-config's `git log` shows two `ci-bot` commits in merge order (<sha-a> then <sha-b>).
+Without `concurrency`, both jobs would clone the same commit and the second `git push` would be
+rejected ("fetch first"). Note: GitHub keeps only one *pending* job per group, so with a third quick
+merge the middle one would be cancelled and the newest tag would win, which is fine for dev.
