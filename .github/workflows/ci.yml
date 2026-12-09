@@ -3,7 +3,7 @@ name: CI
 on: # Triggers with
   push:
     branches: [main] # every merge to main
-    tags: ['v*']
+    tags: ["v*"]
   pull_request: # every PR, on every new commit
   workflow_dispatch:
     inputs:
@@ -15,14 +15,14 @@ on: # Triggers with
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
     runs-on: ubuntu-latest
     permissions:
-      contents: read        # for actions/checkout
-      pull-requests: read   # on PRs, paths-filter asks the GitHub API for the changed files
+      contents: read # for actions/checkout
+      pull-requests: read # on PRs, paths-filter asks the GitHub API for the changed files
     outputs:
       orders: ${{ steps.filter.outputs.orders == 'true' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
       inventory: ${{ steps.filter.outputs.inventory == 'true' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
@@ -71,7 +71,7 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "10.0.x"
-      
+
       - name: Cache NuGet packages
         uses: actions/cache@v6
         with:
@@ -79,14 +79,14 @@ jobs:
           key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
           restore-keys: |
             nuget-${{ runner.os }}-
-      
+
       - run: dotnet restore
       - run: dotnet build --no-restore -c Release
       - name: Compute short tag
         id: vars
         run: |
           echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-  
+
   test:
     needs: [changes, build]
     if: needs.changes.outputs.orders == 'true'
@@ -95,7 +95,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: "10.0.x"
 
       - name: Cache NuGet packages
         uses: actions/cache@v6
@@ -120,7 +120,7 @@ jobs:
           name: test-results
           path: TestResults/*.trx
           retention-days: 7
-  
+
   orders-image:
     needs: [changes, test]
     if: needs.changes.outputs.orders == 'true'
@@ -156,9 +156,53 @@ jobs:
       context: src/inventory-api
       push: ${{ github.event_name == 'push' }}
 
+  update-config:
+    needs: orders-image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.orders-image.outputs.tag != ''
+    runs-on: ubuntu-latest
+    concurrency: config-repo
+    steps:
+      - name: Check out platform-config
+        uses: actions/checkout@v7
+        with:
+          repository: TexMachinna/platform-config
+          token: ${{ secrets.CONFIG_REPO_TOKEN }}
+          path: platform-config
+
+      - name: Install kustomize
+        run: |
+          curl -sSL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.4.3/kustomize_v5.4.3_linux_amd64.tar.gz" | tar xz
+          sudo mv kustomize /usr/local/bin/
+          kustomize version
+
+      - name: Point dev at the new image
+        working-directory: platform-config/apps/orders-api/overlays/dev
+        env:
+          REGISTRY: ${{ vars.REGISTRY }}
+          TAG: ${{ needs.orders-image.outputs.tag }}
+        run: |
+          kustomize edit set image "orders-api=${REGISTRY}/orders-api:${TAG}"
+          cat kustomization.yaml
+
+      - name: Commit and push, only if something changed
+        working-directory: platform-config
+        env:
+          TAG: ${{ needs.orders-image.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add apps/orders-api/overlays/dev/kustomization.yaml
+          if git diff --cached --quiet; then
+            echo "Nothing to commit: dev already points at $TAG"
+            exit 0
+          fi
+          git commit -m "orders-api: dev -> $TAG" -m "Built and published by $RUN_URL"
+          git push
+
   ci-ok:
     if: always()
-    needs: [changes, build, test, orders-image, inventory-test, inventory-image]
+    needs: [changes, build, test, orders-image, inventory-test, inventory-image, update-config]
     runs-on: ubuntu-latest
     steps:
       - name: Every job passed or was skipped
